@@ -1,4 +1,4 @@
-﻿import androidx.compose.animation.Crossfade
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
@@ -82,7 +82,7 @@ import kotlin.math.cos
 import kotlin.math.round
 import kotlin.math.sin
 import platform.posix.SEEK_END
-import platform.posix.remove
+import platform.windows.DeleteFileW
 import platform.posix.fclose
 import platform.posix.fopen
 import platform.posix.fread
@@ -103,6 +103,8 @@ import top.yukonga.miuix.kmp.blur.BlurBlendMode
 import top.yukonga.miuix.kmp.blur.BlurColors
 import top.yukonga.miuix.kmp.blur.isRenderEffectSupported
 import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.basic.TextField
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.blur.textureBlur
@@ -121,15 +123,11 @@ import top.yukonga.miuix.kmp.theme.ThemeController
 import top.yukonga.miuix.kmp.theme.TextStyles
 import top.yukonga.miuix.kmp.theme.defaultTextStyles
 
-private val disguiseRelockSupportedDevices = setOf(
-    "pudding", "pandora", "popsicle", "nezha", "myron",
-)
-
 enum class SampleThemeMode { System, Light, Dark, MonetSystem, MonetLight, MonetDark }
 enum class WorkPage { Flash, Devices, Settings }
 enum class NavigationLabelMode { IconOnly, IconAndLabel }
 enum class FlashMode { KeepData, CleanData }
-enum class RootMode { MagiskPatch, KernelSuLkm, HfTeamGki, FolkPatch, KeepOriginal }
+enum class RootMode { MagiskPatch, KernelSuLkm, FolkPatch, KeepOriginal }
 
 val SampleThemeMode.title: String
     get() = when (this) {
@@ -148,11 +146,11 @@ val RootMode.title: String
     get() = when (this) {
         RootMode.MagiskPatch -> "使用 Magisk 修补"
         RootMode.KernelSuLkm -> "使用 KernelSU-LKM"
-        RootMode.HfTeamGki -> "使用 HF-Team-GKI 内核"
-        RootMode.FolkPatch -> "使用 FolkPatch 修补"
+        RootMode.FolkPatch -> "使用 FolkPatch / APatch 修补"
         RootMode.KeepOriginal -> "保留系统原始状态"
     }
 
+@OptIn(ExperimentalForeignApi::class)
 private fun fetchAnnouncement(): String? {
     val script = buildString {
         appendLine("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(\$false)")
@@ -168,66 +166,34 @@ private fun fetchAnnouncement(): String? {
     val lines = runStreamingShellCommand(
         command = "powershell -NoProfile -ExecutionPolicy Bypass -File \"$scriptPath\"",
     ).outputLines
-    runCatching { remove(scriptPath) }
+    runCatching { DeleteFileW(scriptPath) }
     val text = lines.joinToString("\n").trim()
     return text.ifBlank { null }
 }
 
-private fun buildPreviewPartitionProgress(
+internal fun buildPreviewPartitionProgress(
     flashMode: FlashMode,
-    rootMode: RootMode,
-    rootDebugMode: Boolean,
     autoReboot: Boolean,
     clearGoogleLock: Boolean,
     firmwareImageInfo: FirmwareImageInfo,
-    disguiseRelock: Boolean = false,
 ): FlashPartitionProgress {
     val stages = buildList {
-        val imagePartitions = firmwareImageInfo.partitionNames
-            .let { partitions ->
-                if (rootDebugMode && rootMode == RootMode.KernelSuLkm) {
-                    partitions.filterNot { it.equals("super", ignoreCase = true) }
-                } else {
-                    partitions
-                }
-            }
-            .let { partitions ->
-                val (superStages, otherStages) = partitions.partition { it.equals("super", ignoreCase = true) }
-                otherStages + superStages
-            }
-        if (imagePartitions.isNotEmpty()) {
-            addAll(imagePartitions)
-        } else {
+        val imagePartitions = firmwareImageInfo.partitionNames.filterNot(::isSkippedFlashPartition).sortedWith(
+            compareBy<String> { physicalFlashOrder(it) }.thenBy { it.lowercase() },
+        )
+        if (imagePartitions.isEmpty()) {
             add("等待镜像")
+            return@buildList
         }
-        if (disguiseRelock) {
-            if (none { it.equals("abl", ignoreCase = true) }) add("abl")
-            if (none { it.equals("efisp", ignoreCase = true) }) add("efisp")
-        }
+        addAll(imagePartitions)
         if (flashMode == FlashMode.CleanData) add("userdata")
-        if (rootDebugMode && rootMode == RootMode.KernelSuLkm) add("ROOT")
         if (clearGoogleLock) add("frp")
         if (autoReboot) add("reboot")
     }
 
-    val preferredStage = when (rootMode) {
-        RootMode.FolkPatch -> "boot"
-        RootMode.MagiskPatch -> if (firmwareImageInfo.hasInitBootImage) "init_boot" else "boot"
-        RootMode.KernelSuLkm -> if (firmwareImageInfo.hasInitBootImage) "init_boot" else "boot"
-        RootMode.KeepOriginal -> if (firmwareImageInfo.hasInitBootImage) "init_boot" else "boot"
-        RootMode.HfTeamGki -> "boot"
-    }.let { preferred ->
-        if (flashMode == FlashMode.CleanData) listOf("userdata", preferred) else listOf(preferred)
-    }
-
-    val currentIndex = preferredStage
-        .mapNotNull(stages::indexOf)
-        .firstOrNull { it >= 0 }
-        ?: (stages.size / 2)
-
     return FlashPartitionProgress(
         stages = stages,
-        currentIndex = currentIndex,
+        currentIndex = 0,
         completedCount = 0,
     )
 }
@@ -299,18 +265,15 @@ private fun SampleApp() {
         mutableStateOf(rootManagerOptionsFor(RootMode.MagiskPatch).firstOrNull()?.id ?: "auto")
     }
     var folkPatchManagerVersion by remember {
-        mutableStateOf(rootManagerOptionsFor(RootMode.FolkPatch).firstOrNull()?.id ?: "0.13.0")
+        mutableStateOf(rootManagerOptionsFor(RootMode.FolkPatch).firstOrNull()?.id ?: "folkpatch")
     }
+    var kernelPatchSuperKey by remember { mutableStateOf("") }
     var kernelSuLkmManagerVersion by remember {
         mutableStateOf("kernelsu-official")
     }
-    var hfTeamGkiManagerVersion by remember {
-        mutableStateOf(rootManagerOptionsFor(RootMode.HfTeamGki).firstOrNull()?.id ?: "default")
-    }
+    var bootPatchTarget by remember { mutableStateOf(BootPatchTarget.Auto) }
     var autoReboot by remember { mutableStateOf(true) }
     var clearGoogleLock by remember { mutableStateOf(false) }
-    var disguiseRelock by remember { mutableStateOf(false) }
-    var showDisguiseRelockConfirm by remember { mutableStateOf(false) }
     var fastbootDevices by remember { mutableStateOf(emptyList<FastbootDevice>()) }
     var selectedDeviceIndex by remember { mutableIntStateOf(0) }
     var isScanningDevices by remember { mutableStateOf(false) }
@@ -326,21 +289,15 @@ private fun SampleApp() {
     }
     val previewPartitionProgress = remember(
         flashMode,
-        rootMode,
-        rootDebugMode,
         autoReboot,
         clearGoogleLock,
         firmwareImageInfo,
-        disguiseRelock,
     ) {
         buildPreviewPartitionProgress(
             flashMode = flashMode,
-            rootMode = rootMode,
-            rootDebugMode = rootDebugMode,
             autoReboot = autoReboot,
             clearGoogleLock = clearGoogleLock,
             firmwareImageInfo = firmwareImageInfo,
-            disguiseRelock = disguiseRelock,
         )
     }
     val rootManagerOptions = remember(rootMode) { rootManagerOptionsFor(rootMode) }
@@ -348,7 +305,6 @@ private fun SampleApp() {
         RootMode.MagiskPatch -> magiskManagerVersion
         RootMode.KernelSuLkm -> kernelSuLkmManagerVersion
         RootMode.FolkPatch -> folkPatchManagerVersion
-        RootMode.HfTeamGki -> hfTeamGkiManagerVersion
         RootMode.KeepOriginal -> null
     }
     var announcementText by remember { mutableStateOf<String?>(null) }
@@ -356,9 +312,11 @@ private fun SampleApp() {
     val logLines = remember { mutableStateListOf<String>() }
     var logByteCount by remember { mutableIntStateOf(0) }
     var logSnapshotRevision by remember { mutableIntStateOf(0) }
-    var partitionProgress by remember { mutableStateOf(previewPartitionProgress) }
+    val idlePartitionProgress = if (debugMode && rootDebugMode) {
+        FlashPartitionProgress(stages = listOf("本机修补"), currentIndex = 0)
+    } else previewPartitionProgress
+    var partitionProgress by remember { mutableStateOf(idlePartitionProgress) }
     var extractionProgress by remember { mutableStateOf(ZstdExtractionProgress()) }
-    var waitProgress by remember { mutableStateOf(WaitProgress()) }
     var managerDownloadProgress by remember { mutableStateOf(ManagerDownloadProgress()) }
     val uiScope = rememberCoroutineScope()
 
@@ -393,17 +351,8 @@ private fun SampleApp() {
         appendLog(if (path != null) "日志已导出 $path" else "日志导出失败")
     }
 
-    fun requestDisguiseRelockChange(enabled: Boolean) {
-        if (enabled) {
-            if (!disguiseRelock) showDisguiseRelockConfirm = true
-        } else {
-            showDisguiseRelockConfirm = false
-            disguiseRelock = false
-        }
-    }
-
     fun refreshDevices() {
-        if (isScanningDevices) return
+        if (isScanningDevices || debugMode) return
         isScanningDevices = true
         appendLog("正在扫描 Fastboot 设备")
         uiScope.launch {
@@ -432,162 +381,91 @@ private fun SampleApp() {
 
     fun startFlash() {
         if (isFlashing) return
+        val debug = debugMode
+        val patchOnly = debug && rootDebugMode
         val selectedDevice = fastbootDevices.getOrNull(selectedDeviceIndex)
-        if (selectedDevice == null && !debugMode) {
+        if (selectedDevice == null && !debug) {
             appendLog("未选择目标设备")
             return
         }
-        appendLog(if (debugMode) "开始执行 Debug 模式刷机任务" else "开始执行真实刷机任务")
+        val selectedRoot = rootMode
+        val selectedManager = rootManagerVersion
+        val selectedTarget = bootPatchTarget
+        val selectedSuperKey = kernelPatchSuperKey
+        val selectedFlashMode = flashMode
+        val rebootAfterFlash = autoReboot
+        val eraseFrp = clearGoogleLock
+        val verifyRom = verifyPackage
+        val stages = previewPartitionProgress.stages
+        appendLog(when {
+            patchOnly -> "开始在本机修补镜像"
+            debug -> "开始预演刷机流程"
+            else -> "开始执行真实刷机任务"
+        })
         isFlashing = true
-        partitionProgress = previewPartitionProgress
+        partitionProgress = idlePartitionProgress
         extractionProgress = ZstdExtractionProgress()
-        waitProgress = WaitProgress()
         managerDownloadProgress = ManagerDownloadProgress()
+        val reportDownload: (ManagerDownloadProgress) -> Unit = { progress ->
+            uiScope.launch { managerDownloadProgress = progress }
+        }
         uiScope.launch {
             try {
                 withContext(Dispatchers.Default) {
-                    if (debugMode) {
-                        appendLogFromWorker("Debug 模式已开启，开始模拟刷机")
-                        appendLogFromWorker("目标设备 DEBUG-SIMULATOR")
-                        when (rootMode) {
-                            RootMode.MagiskPatch -> {
-                                appendLogFromWorker("开始模拟 Magisk 修补")
-                                appendLogFromWorker("管理器版本 ${rootManagerOptions.firstOrNull { it.id == rootManagerVersion }?.title ?: "自动检测"}")
-                                delay(500)
-                                appendLogFromWorker("模拟解包 boot / init_boot")
-                                delay(500)
-                                appendLogFromWorker("模拟执行 Magisk 补丁")
-                                delay(500)
-                                appendLogFromWorker("模拟生成 Magisk 修补镜像")
-                                delay(500)
-                            }
-                            RootMode.KernelSuLkm -> {
-                                appendLogFromWorker("已选择 KernelSU-LKM 管理器 ${rootManagerOptions.firstOrNull { it.id == rootManagerVersion }?.title ?: "KernelSU-Official"}")
-                            }
-                            RootMode.FolkPatch -> {
-                                appendLogFromWorker("开始模拟 FolkPatch 修补")
-                                appendLogFromWorker("管理器版本 ${rootManagerOptions.firstOrNull { it.id == rootManagerVersion }?.title ?: "默认版本"}")
-                                delay(500)
-                                appendLogFromWorker("模拟解包 boot.img")
-                                delay(500)
-                                appendLogFromWorker("模拟执行 kernel 修补")
-                                delay(500)
-                                appendLogFromWorker("模拟回封 boot.img")
-                                delay(500)
-                            }
-                            RootMode.HfTeamGki -> {
-                                appendLogFromWorker("开始模拟 HF-Team-GKI 内核替换")
-                                appendLogFromWorker("管理器版本 ${rootManagerOptions.firstOrNull { it.id == rootManagerVersion }?.title ?: "默认版本"}")
-                                delay(500)
-                                appendLogFromWorker("模拟载入 GKI 内核镜像")
-                                delay(500)
-                                appendLogFromWorker("模拟写入 boot 内核")
-                                delay(500)
-                            }
-                            RootMode.KeepOriginal -> {
-                                appendLogFromWorker("保留原始系统状态，跳过 ROOT 修补")
-                                delay(500)
-                            }
-                        }
-                        previewPartitionProgress.stages.forEachIndexed { index, stage ->
-                            uiScope.launch {
-                                partitionProgress = FlashPartitionProgress(
-                                    stages = previewPartitionProgress.stages,
-                                    currentIndex = index,
-                                    completedCount = index,
-                                )
-                            }
-                            appendLogFromWorker("模拟刷写分区 $stage")
-                            delay(500)
-                        }
-                        if (rootMode == RootMode.KernelSuLkm) {
-                            if (rootDebugMode) {
-                                appendLogFromWorker("ROOT-debug 模式已开启，开始执行真实 LKM 修补")
-                                val prepared = executeKernelSuLkmRootDebug(
-                                    serial = selectedDevice?.serial.orEmpty(),
-                                    rootManagerVersion = rootManagerVersion,
-                                    appendLog = ::appendLogFromWorker,
-                                    onWaitProgressUpdate = { progress ->
-                                        uiScope.launch {
-                                            waitProgress = progress
-                                        }
-                                    },
-                                    onManagerDownloadProgressUpdate = { progress ->
-                                        uiScope.launch {
-                                            managerDownloadProgress = progress
-                                        }
-                                    },
-                                )
-                                if (prepared) {
-                                    appendLogFromWorker("ROOT-debug 修补完成，可继续验证修补产物")
-                                } else {
-                                    appendLogFromWorker("ROOT-debug 修补失败")
-                                }
-                            } else {
-                                appendLogFromWorker("开始模拟 LKM 后置 ROOT 流程")
-                                appendLogFromWorker("LKM 类需要在刷入 ROM 后打开 USB 调试，并允许 USB 安装")
-                                delay(500)
-                                appendLogFromWorker("模拟推送 ROOT 管理器 APK")
-                                delay(500)
-                                appendLogFromWorker("模拟设备端 ksud boot-patch 修补")
-                                delay(500)
-                                appendLogFromWorker("模拟安装管理器并准备刷入 ramdisk")
-                                delay(500)
-                            }
-                        }
-                        uiScope.launch {
-                            partitionProgress = FlashPartitionProgress(
-                                stages = previewPartitionProgress.stages,
-                                currentIndex = previewPartitionProgress.stages.lastIndex.coerceAtLeast(0),
-                                completedCount = previewPartitionProgress.stages.size,
+                    when {
+                        patchOnly -> {
+                            val success = executeOfflineRootDebug(
+                                rootMode = selectedRoot,
+                                rootManagerVersion = selectedManager,
+                                appendLog = ::appendLogFromWorker,
+                                onManagerDownloadProgressUpdate = reportDownload,
+                                bootPatchTarget = selectedTarget,
+                                superKey = selectedSuperKey,
                             )
+                            if (success) {
+                                uiScope.launch { partitionProgress = partitionProgress.copy(completedCount = 1) }
+                            } else {
+                                appendLogFromWorker("本机修补失败")
+                            }
                         }
-                        appendLogFromWorker("Debug 模式模拟完成")
-                    } else {
-                        executeFlashWorkflow(
+                        debug -> {
+                            appendLogFromWorker("预演 ROOT 方案：${selectedRoot.title}")
+                            stages.forEachIndexed { index, stage ->
+                                uiScope.launch {
+                                    partitionProgress = FlashPartitionProgress(stages, index, index)
+                                }
+                                appendLogFromWorker("预演刷写步骤 $stage")
+                                delay(500)
+                            }
+                            uiScope.launch {
+                                partitionProgress = FlashPartitionProgress(stages, stages.lastIndex.coerceAtLeast(0), stages.size)
+                            }
+                            appendLogFromWorker("刷机预演完成")
+                        }
+                        else -> executeFlashWorkflow(
                             serial = selectedDevice!!.serial,
-                            flashMode = flashMode,
-                            rootMode = rootMode,
-                            rootManagerVersion = rootManagerVersion,
-                            rootDebugMode = rootDebugMode,
-                            autoReboot = autoReboot,
-                            clearGoogleLock = clearGoogleLock,
-                            verifyPackage = verifyPackage,
+                            flashMode = selectedFlashMode,
+                            rootMode = selectedRoot,
+                            rootManagerVersion = selectedManager,
+                            rootDebugMode = false,
+                            autoReboot = rebootAfterFlash,
+                            clearGoogleLock = eraseFrp,
+                            verifyPackage = verifyRom,
                             romPackageInfo = romPackageInfo,
-                            disguiseRelock = disguiseRelock,
                             appendLog = ::appendLogFromWorker,
-                            onProgressUpdate = { progress ->
-                                uiScope.launch {
-                                    partitionProgress = progress
-                                }
-                            },
-                            onExtractionProgressUpdate = { progress ->
-                                uiScope.launch {
-                                    extractionProgress = progress
-                                }
-                            },
-                            onWaitProgressUpdate = { progress ->
-                                uiScope.launch {
-                                    waitProgress = progress
-                                }
-                            },
-                            onManagerDownloadProgressUpdate = { progress ->
-                                uiScope.launch {
-                                    managerDownloadProgress = progress
-                                }
-                            },
+                            onProgressUpdate = { progress -> uiScope.launch { partitionProgress = progress } },
+                            onExtractionProgressUpdate = { progress -> uiScope.launch { extractionProgress = progress } },
+                            onManagerDownloadProgressUpdate = reportDownload,
+                            bootPatchTarget = selectedTarget,
+                            superKey = selectedSuperKey,
                         )
                     }
                 }
             } catch (t: Throwable) {
-                appendLog("刷机流程异常 ${t.message ?: t::class.simpleName.orEmpty()}")
+                appendLog("任务失败 ${t.message ?: t::class.simpleName.orEmpty()}")
             } finally {
                 isFlashing = false
-                waitProgress = WaitProgress()
                 managerDownloadProgress = ManagerDownloadProgress()
-                if (!extractionProgress.isActive) {
-                    extractionProgress = extractionProgress.copy(currentFile = extractionProgress.currentFile)
-                }
             }
         }
     }
@@ -692,7 +570,6 @@ private fun SampleApp() {
                 RootMode.MagiskPatch -> magiskManagerVersion = fallback
                 RootMode.KernelSuLkm -> kernelSuLkmManagerVersion = fallback
                 RootMode.FolkPatch -> folkPatchManagerVersion = fallback
-                RootMode.HfTeamGki -> hfTeamGkiManagerVersion = fallback
                 RootMode.KeepOriginal -> Unit
             }
         }
@@ -704,10 +581,8 @@ private fun SampleApp() {
         }
     }
 
-    LaunchedEffect(previewPartitionProgress, isFlashing) {
-        if (!isFlashing) {
-            partitionProgress = previewPartitionProgress
-        }
+    LaunchedEffect(idlePartitionProgress) {
+        if (!isFlashing) partitionProgress = idlePartitionProgress
     }
 
     MiuixTheme(controller = controller, textStyles = textStyles) {
@@ -746,6 +621,10 @@ private fun SampleApp() {
                                   onFlashModeChange = { flashMode = it },
                                   rootMode = rootMode,
                                   onRootModeChange = { rootMode = it },
+                                  bootPatchTarget = bootPatchTarget,
+                                  onBootPatchTargetChange = { bootPatchTarget = it },
+                                  kernelPatchSuperKey = kernelPatchSuperKey,
+                                  onKernelPatchSuperKeyChange = { kernelPatchSuperKey = it.trim() },
                                   rootManagerVersion = rootManagerVersion,
                                   rootManagerOptions = rootManagerOptions,
                                   onRootManagerVersionChange = {
@@ -753,7 +632,6 @@ private fun SampleApp() {
                                           RootMode.MagiskPatch -> magiskManagerVersion = it
                                           RootMode.KernelSuLkm -> kernelSuLkmManagerVersion = it
                                           RootMode.FolkPatch -> folkPatchManagerVersion = it
-                                          RootMode.HfTeamGki -> hfTeamGkiManagerVersion = it
                                           RootMode.KeepOriginal -> Unit
                                       }
                                   },
@@ -781,12 +659,10 @@ private fun SampleApp() {
                                   logLines = logLines,
                                   partitionProgress = partitionProgress,
                                   extractionProgress = extractionProgress,
-                                  waitProgress = waitProgress,
                                   managerDownloadProgress = managerDownloadProgress,
-                                  rootDebugMode = rootDebugMode,
+                                  debugMode = debugMode,
+                                  patchOnly = debugMode && rootDebugMode,
                                   isFlashing = isFlashing,
-                                  disguiseRelock = disguiseRelock,
-                                  onDisguiseRelockChange = ::requestDisguiseRelockChange,
                             )
                             WorkPage.Devices -> DevicesPage(
                                 isWideLayout = isWideLayout,
@@ -875,79 +751,6 @@ private fun SampleApp() {
                         }
                     }
                 }
-
-                if (showDisguiseRelockConfirm) {
-                    DisguiseRelockConfirmDialog(
-                        onCancel = { showDisguiseRelockConfirm = false },
-                        onConfirm = {
-                            disguiseRelock = true
-                            showDisguiseRelockConfirm = false
-                        },
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DisguiseRelockConfirmDialog(
-    onCancel: () -> Unit,
-    onConfirm: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.45f))
-            .zIndex(30f)
-            .clickable { onCancel() },
-        contentAlignment = Alignment.Center,
-    ) {
-        Card(
-            modifier = Modifier
-                .widthIn(max = 560.dp)
-                .padding(32.dp)
-                .clickable { /* consume click */ },
-        ) {
-            Column(
-                modifier = Modifier.padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                Text(
-                    text = "伪装回锁确认",
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(
-                        "1. 伪装回锁为极客功能，不追随极致隐藏与谷歌三绿请不要开",
-                        "2. 无论所有 ROM，当刷入到假回锁开启状态的 ROM 时都需要手动进 REC 格式化一次 DATA",
-                        "3. 此选项极不稳定，在官方更新 rollback_index 后会导致加载旧版本 abl 无法开机",
-                        "4. 小白瞎选造成的不开机与 ROMer 无关",
-                        "5. 继续即代表同意本协议",
-                    ).forEach { line ->
-                        Text(
-                            text = line,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        )
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    TextButton(
-                        text = "取消",
-                        modifier = Modifier.weight(1f),
-                        onClick = onCancel,
-                    )
-                    TextButton(
-                        text = "继续",
-                        modifier = Modifier.weight(1f),
-                        onClick = onConfirm,
-                        colors = ButtonDefaults.textButtonColorsPrimary(),
-                    )
-                }
             }
         }
     }
@@ -990,6 +793,10 @@ private fun FlashPage(
     onFlashModeChange: (FlashMode) -> Unit,
     rootMode: RootMode,
     onRootModeChange: (RootMode) -> Unit,
+    bootPatchTarget: BootPatchTarget,
+    onBootPatchTargetChange: (BootPatchTarget) -> Unit,
+    kernelPatchSuperKey: String,
+    onKernelPatchSuperKeyChange: (String) -> Unit,
     rootManagerVersion: String?,
     rootManagerOptions: List<RootManagerOption>,
     onRootManagerVersionChange: (String) -> Unit,
@@ -1008,12 +815,10 @@ private fun FlashPage(
     logLines: List<String>,
     partitionProgress: FlashPartitionProgress,
     extractionProgress: ZstdExtractionProgress,
-    waitProgress: WaitProgress,
     managerDownloadProgress: ManagerDownloadProgress,
-    rootDebugMode: Boolean,
+    debugMode: Boolean,
+    patchOnly: Boolean,
     isFlashing: Boolean,
-    disguiseRelock: Boolean,
-    onDisguiseRelockChange: (Boolean) -> Unit,
 ) {
     if (isWideLayout) {
         val contentScrollState = rememberScrollState()
@@ -1063,8 +868,11 @@ private fun FlashPage(
                                     onRootManagerVersionChange = onRootManagerVersionChange,
                                 )
                             }
-                            if (rootMode == RootMode.KernelSuLkm) {
-                                LkmModeNoticePanel()
+                            if (rootMode == RootMode.KernelSuLkm || rootMode == RootMode.MagiskPatch) {
+                                BootPatchTargetPanel(bootPatchTarget, firmwareImageInfo, onBootPatchTargetChange)
+                            }
+                            if (rootMode == RootMode.FolkPatch) {
+                                KernelPatchSuperKeyPanel(kernelPatchSuperKey, onKernelPatchSuperKeyChange)
                             }
                             DeviceSettingsPanel(
                                 autoReboot = autoReboot,
@@ -1074,12 +882,6 @@ private fun FlashPage(
                                 onSelectDeviceIndex = onSelectDeviceIndex,
                                 isScanningDevices = isScanningDevices,
                             )
-                            if (romPackageInfo.deviceName.lowercase() in disguiseRelockSupportedDevices) {
-                                DisguiseRelockPanel(
-                                    disguiseRelock = disguiseRelock,
-                                    onDisguiseRelockChange = onDisguiseRelockChange,
-                                )
-                            }
                         }
                         Column(
                             modifier = Modifier
@@ -1093,6 +895,8 @@ private fun FlashPage(
                                 firmwareImageInfo = firmwareImageInfo,
                             )
                             FlashActionPanel(
+                                debugMode = debugMode,
+                                patchOnly = patchOnly,
                                 fastbootDevices = fastbootDevices,
                                 selectedDeviceIndex = selectedDeviceIndex,
                                 onRefreshDevices = onRefreshDevices,
@@ -1111,7 +915,6 @@ private fun FlashPage(
                 logLines = logLines,
                 partitionProgress = partitionProgress,
                 extractionProgress = extractionProgress,
-                waitProgress = waitProgress,
                 managerDownloadProgress = managerDownloadProgress,
                 isAnimating = isFlashing,
                 onExportLogs = onExportLogs,
@@ -1154,8 +957,11 @@ private fun FlashPage(
                         onRootManagerVersionChange = onRootManagerVersionChange,
                     )
                 }
-                if (rootMode == RootMode.KernelSuLkm) {
-                    LkmModeNoticePanel()
+                if (rootMode == RootMode.KernelSuLkm || rootMode == RootMode.MagiskPatch) {
+                    BootPatchTargetPanel(bootPatchTarget, firmwareImageInfo, onBootPatchTargetChange)
+                }
+                if (rootMode == RootMode.FolkPatch) {
+                    KernelPatchSuperKeyPanel(kernelPatchSuperKey, onKernelPatchSuperKeyChange)
                 }
                 DeviceSettingsPanel(
                     autoReboot = autoReboot,
@@ -1165,18 +971,14 @@ private fun FlashPage(
                     onSelectDeviceIndex = onSelectDeviceIndex,
                     isScanningDevices = isScanningDevices,
                 )
-                if (romPackageInfo.deviceName.lowercase() in disguiseRelockSupportedDevices) {
-                    DisguiseRelockPanel(
-                        disguiseRelock = disguiseRelock,
-                        onDisguiseRelockChange = onDisguiseRelockChange,
-                    )
-                }
                 DeviceAboutPanel(
                     romPackageInfo = romPackageInfo,
                     displayDeviceName = resolvedDeviceDisplayName,
                     firmwareImageInfo = firmwareImageInfo,
                 )
                 FlashActionPanel(
+                    debugMode = debugMode,
+                    patchOnly = patchOnly,
                     fastbootDevices = fastbootDevices,
                     selectedDeviceIndex = selectedDeviceIndex,
                     onRefreshDevices = onRefreshDevices,
@@ -1190,7 +992,6 @@ private fun FlashPage(
                     logLines = logLines,
                     partitionProgress = partitionProgress,
                     extractionProgress = extractionProgress,
-                    waitProgress = waitProgress,
                     managerDownloadProgress = managerDownloadProgress,
                     isAnimating = isFlashing,
                     onExportLogs = onExportLogs,
@@ -1680,6 +1481,8 @@ private fun DeviceSettingsPanel(
 
 @Composable
 private fun FlashActionPanel(
+    debugMode: Boolean,
+    patchOnly: Boolean,
     fastbootDevices: List<FastbootDevice>,
     selectedDeviceIndex: Int,
     onRefreshDevices: () -> Unit,
@@ -1697,11 +1500,11 @@ private fun FlashActionPanel(
         Card {
             Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    text = selectedDevice?.serial ?: "未选择目标设备",
+                    text = if (debugMode) "本机调试" else selectedDevice?.serial ?: "未选择目标设备",
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                 )
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    TextButton(text = "刷新设备", modifier = Modifier.weight(1f), onClick = onRefreshDevices)
+                    TextButton(text = "刷新设备", modifier = Modifier.weight(1f), onClick = onRefreshDevices, enabled = !debugMode)
                     TextButton(text = "清空日志", modifier = Modifier.weight(1f), onClick = onClearLogs)
                 }
                 if (isFlashing) {
@@ -1713,7 +1516,11 @@ private fun FlashActionPanel(
                         ) {
                             SweepRingProgressIndicator()
                             Text(
-                                text = "刷机进行中",
+                                text = when {
+                                    patchOnly -> "正在本机修补镜像"
+                                    debugMode -> "正在预演刷机流程"
+                                    else -> "刷机进行中"
+                                },
                                 color = MiuixTheme.colorScheme.onSurface,
                             )
                             Text(
@@ -1735,7 +1542,11 @@ private fun FlashActionPanel(
                             modifier = Modifier.weight(1f),
                         )
                         TextButton(
-                            text = "开始刷机",
+                            text = when {
+                                patchOnly -> "本机修补"
+                                debugMode -> "开始预演"
+                                else -> "开始刷机"
+                            },
                             modifier = Modifier.weight(1f),
                             onClick = onStartFlash,
                             colors = ButtonDefaults.textButtonColorsPrimary(),
@@ -1806,7 +1617,6 @@ private fun FlashLogPanel(
     logLines: List<String>,
     partitionProgress: FlashPartitionProgress,
     extractionProgress: ZstdExtractionProgress,
-    waitProgress: WaitProgress,
     managerDownloadProgress: ManagerDownloadProgress,
     isAnimating: Boolean,
     onExportLogs: () -> Unit,
@@ -1841,12 +1651,6 @@ private fun FlashLogPanel(
                 if (extractionProgress.isActive || extractionProgress.totalCount > 0) {
                     ZstdExtractionProgressPanel(
                         extractionProgress = extractionProgress,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                if (waitProgress.isActive || waitProgress.totalSteps > 0) {
-                    WaitProgressPanel(
-                        waitProgress = waitProgress,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -1927,37 +1731,6 @@ private fun ZstdExtractionProgressPanel(
 }
 
 @Composable
-private fun WaitProgressPanel(
-    waitProgress: WaitProgress,
-    modifier: Modifier = Modifier,
-) {
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(text = waitProgress.title.ifBlank { "等待设备" })
-            Text(
-                text = "${(waitProgress.fraction.coerceIn(0f, 1f) * 100f).toInt()}%",
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-            )
-        }
-        LinearProgressIndicator(
-            progress = waitProgress.fraction.coerceIn(0f, 1f),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Text(
-            text = "${waitProgress.currentStep}/${waitProgress.totalSteps}",
-            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-        )
-    }
-}
-
-@Composable
 private fun ManagerDownloadProgressPanel(
     downloadProgress: ManagerDownloadProgress,
     modifier: Modifier = Modifier,
@@ -2030,15 +1803,13 @@ private fun DeviceAboutPanel(
     firmwareImageInfo: FirmwareImageInfo,
     modifier: Modifier = Modifier,
 ) {
-    val ramdiskValue = when {
-        firmwareImageInfo.hasInitBootImage -> firmwareImageInfo.initBootImageName.removeSuffix(".img")
-        firmwareImageInfo.hasBootImage -> firmwareImageInfo.bootImageName.removeSuffix(".img")
-        else -> "未找到"
-    }
+    val bootImages = firmwareImageInfo.imageNames.filter {
+        it.equals("boot.img", ignoreCase = true) || it.equals("init_boot.img", ignoreCase = true)
+    }.joinToString(" / ").ifEmpty { "未找到" }
     val metrics = listOf(
         "处理器" to romPackageInfo.deviceCpu,
         "刷入工具版本" to "OS3.0.260504",
-        "ramdisk" to ramdiskValue,
+        "启动镜像" to bootImages,
         "作者" to romPackageInfo.author,
     )
 
@@ -2448,7 +2219,13 @@ private fun PreferencesPanel(
             SwitchPreference(title = "刷写前校验包", checked = verifyPackage, onCheckedChange = onVerifyPackageChange)
             SwitchPreference(title = "自动输出日志", checked = autoExportLogs, onCheckedChange = onAutoExportLogsChange)
             SwitchPreference(title = "Debug 模式", checked = debugMode, onCheckedChange = onDebugModeChange)
-            SwitchPreference(title = "ROOT-debug 模式", checked = rootDebugMode, onCheckedChange = onRootDebugModeChange)
+            SwitchPreference(
+                title = "ROOT-debug 模式",
+                summary = "同时开启 Debug 时，仅在本机生成修补镜像",
+                checked = rootDebugMode,
+                onCheckedChange = onRootDebugModeChange,
+                enabled = debugMode,
+            )
             CheckboxPreference(
                 checkboxLocation = CheckboxLocation.End,
                 title = "窗口置顶",
@@ -2588,15 +2365,14 @@ private fun RootManagerVersionPanel(
     onRootManagerVersionChange: (String) -> Unit,
 ) {
     val title = when (rootMode) {
-        RootMode.MagiskPatch -> "Magisk 管理器版本"
-        RootMode.KernelSuLkm -> "KernelSU-LKM 管理器"
-        RootMode.FolkPatch -> "FolkPatch 版本"
-        RootMode.HfTeamGki -> "HF-Team-GKI 版本"
+        RootMode.MagiskPatch -> "Magisk 版本"
+        RootMode.KernelSuLkm -> "KernelSU-LKM 分支"
+        RootMode.FolkPatch -> "KernelPatch 管理器"
         RootMode.KeepOriginal -> "管理器版本"
     }
     DropdownPanel(
         title = title,
-        summary = "选择当前 ROOT 方案对应的版本",
+        summary = "修补工具已内置，无需联网",
         items = rootManagerOptions.map { SpinnerEntry(title = it.title) },
         selectedIndex = rootManagerOptions.indexOfFirst { it.id == rootManagerVersion }.coerceAtLeast(0),
         onSelectedIndexChange = { onRootManagerVersionChange(rootManagerOptions[it].id) },
@@ -2604,21 +2380,54 @@ private fun RootManagerVersionPanel(
 }
 
 @Composable
-private fun LkmModeNoticePanel(
-    modifier: Modifier = Modifier,
+private fun KernelPatchSuperKeyPanel(
+    superKey: String,
+    onSuperKeyChange: (String) -> Unit,
 ) {
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SmallTitle(text = "LKM 提示")
+    val error = kernelPatchSuperKeyError(superKey)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SmallTitle(text = "超级密钥")
         Card {
             Column(
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(text = "LKM 类需要在刷入 ROM 后打开 USB 调试", color = MiuixTheme.colorScheme.onSurface)
-                Text(text = "并允许 USB 安装，随后才会进入 ROOT 流程", color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                TextField(
+                    value = superKey,
+                    onValueChange = onSuperKeyChange,
+                    label = "留空则由管理器签名授权（推荐）",
+                    useLabelAsPlaceholder = true,
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = error ?: if (superKey.isEmpty()) {
+                        "不写入密钥，开机后安装对应管理器即可授权"
+                    } else {
+                        "将以哈希方式写入内核，请牢记此密钥"
+                    },
+                    color = if (error != null) Color(0xFFE5484D) else MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    fontSize = 13.sp,
+                )
             }
         }
     }
+}
+
+@Composable
+private fun BootPatchTargetPanel(
+    target: BootPatchTarget,
+    firmwareImageInfo: FirmwareImageInfo,
+    onTargetChange: (BootPatchTarget) -> Unit,
+) {
+    DropdownPanel(
+        title = "修补分区",
+        summary = "刷写前在本机生成所选分区的修补镜像",
+        items = BootPatchTarget.entries.map { SpinnerEntry(title = it.displayTitle(firmwareImageInfo)) },
+        selectedIndex = target.ordinal,
+        onSelectedIndexChange = { onTargetChange(BootPatchTarget.entries[it]) },
+    )
 }
 
 @Composable
@@ -2649,33 +2458,4 @@ private fun ThemeOption(
             if (selected) Text(text = "当前", color = MiuixTheme.colorScheme.primary)
         },
     )
-}
-
-@Composable
-private fun DisguiseRelockPanel(
-    disguiseRelock: Boolean,
-    onDisguiseRelockChange: (Boolean) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SmallTitle(text = "伪装回锁")
-        Card {
-            SwitchPreference(
-                title = "伪装回锁",
-                checked = disguiseRelock,
-                onCheckedChange = onDisguiseRelockChange,
-            )
-        }
-        if (disguiseRelock) {
-            Card {
-                Column(
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(text = "首次刷入伪装回锁后需要格式化 data 分区", color = MiuixTheme.colorScheme.onSurface)
-                    Text(text = "后续 OTA 升级无需再次格式化", color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-                }
-            }
-        }
-    }
 }

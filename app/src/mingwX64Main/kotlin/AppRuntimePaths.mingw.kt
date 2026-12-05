@@ -2,9 +2,9 @@ import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.UShortVar
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.memScoped
-import kotlinx.cinterop.toKString
 import kotlinx.cinterop.toKStringFromUtf16
-import platform.posix.getenv
+import platform.windows.GetEnvironmentVariableW
+import platform.windows.GetFullPathNameW
 import platform.windows.GetModuleFileNameW
 
 private val appRuntimeBaseDir: String by lazy(::detectAppRuntimeBaseDir)
@@ -75,7 +75,7 @@ fun resolveCandidatePaths(path: String): List<String> {
 }
 
 private fun isAbsoluteWindowsPath(path: String): Boolean =
-    path.length >= 3 && path[1] == ':' && (path[2] == '\\' || path[2] == '/')
+    path.startsWith("\\\\") || (path.length >= 3 && path[1] == ':' && (path[2] == '\\' || path[2] == '/'))
 
 private fun normalizeRelativeRuntimePath(path: String): String {
     val trimmed = path.trim()
@@ -97,9 +97,15 @@ private fun detectAppRuntimeBaseDir(): String = memScoped {
 }
 
 @OptIn(ExperimentalForeignApi::class)
-private fun detectAppRuntimeTempDir(): String {
-    val tempRoot = getenv("TEMP")?.toKString()
-        ?: getenv("TMP")?.toKString()
-        ?: "$appRuntimeBaseDir\\tmp"
-    return tempRoot.replace('/', '\\').trimEnd('\\') + "\\WinFlasher"
+private fun detectAppRuntimeTempDir(): String = memScoped {
+    val capacity = 32768
+    val buffer = allocArray<UShortVar>(capacity)
+    fun environment(name: String): String? {
+        val length = GetEnvironmentVariableW(name, buffer, capacity.toUInt())
+        return if (length > 0u && length < capacity.toUInt()) buffer.toKStringFromUtf16() else null
+    }
+    val tempRoot = environment("TEMP") ?: environment("TMP") ?: "$appRuntimeBaseDir\\tmp"
+    val length = GetFullPathNameW(tempRoot, capacity.toUInt(), buffer, null)
+    val absolute = if (length > 0u && length < capacity.toUInt()) buffer.toKStringFromUtf16() else tempRoot
+    absolute.replace('/', '\\').trimEnd('\\') + "\\WinFlasher"
 }

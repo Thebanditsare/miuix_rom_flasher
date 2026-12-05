@@ -1,3 +1,5 @@
+import java.io.RandomAccessFile
+import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeHostTest
 import org.jetbrains.kotlin.gradle.tasks.KotlinNativeLink
 
 plugins {
@@ -32,6 +34,9 @@ kotlin {
     }
 
     sourceSets {
+        mingwX64Test.dependencies {
+            implementation(kotlin("test"))
+        }
         commonMain.dependencies {
             implementation(compose.runtime)
             implementation(compose.ui)
@@ -47,14 +52,38 @@ kotlin {
 val angleDllDir = layout.projectDirectory.dir("libs")
 val toolDir = rootProject.layout.projectDirectory.dir("META-INF")
 val firmwareDir = rootProject.layout.projectDirectory.dir("firmware-update")
-val folkToolDir = rootProject.layout.projectDirectory.dir(".codex-cache/FolkTool")
-val magiskPatcherDir = rootProject.layout.projectDirectory.dir(".codex-cache/MagiskPatcher")
 val composeResourceDir = layout.buildDirectory.dir("generated/compose/resourceGenerator/preparedResources/commonMain/composeResources")
 val appIconPng = layout.projectDirectory.file("src/commonMain/composeResources/drawable/app_icon.png")
 val appIconIco = layout.projectDirectory.file("src/commonMain/composeResources/drawable/app_icon.ico")
 val embedExeIconScript = rootProject.layout.projectDirectory.file("tools/embed-exe-icon.py")
 
+val bundledRootFiles = buildSet {
+    add("magisk/Magisk-v31.1.apk")
+    addAll(listOf("kptools.exe", "msys-2.0.dll", "msys-z.dll", "folkpatch/kpimg", "apatch/kpimg").map { "kernelpatch/$it" })
+    val kmis = listOf("android12-5.10", "android13-5.10", "android13-5.15", "android14-5.15",
+        "android14-6.1", "android15-6.6", "android16-6.12", "android17-6.18")
+    for ((variant, prefix) in mapOf("kernelsu-official" to "lkm-aarch64-", "sukisu-ultra" to "lkm-aarch64-",
+        "kernelsu-next" to "aarch64_", "resukisu" to "")) {
+        add("kernelsu/$variant/ksuinit-aarch64")
+        for (kmi in kmis) add("kernelsu/$variant/$prefix${kmi}_kernelsu.ko")
+    }
+}
+val metaInputs = fileTree(toolDir) { exclude("**/temp.gz") }
+fun checkBundledTools(meta: File) {
+    val tools = meta.resolve("tools")
+    val found = tools.walkTopDown().filter { it.isFile && it.name != "temp.gz" }
+        .map { it.relativeTo(tools).invariantSeparatorsPath }.toSet()
+    check(found == bundledRootFiles) { "Bundled ROOT manifest mismatch. Missing ${bundledRootFiles - found}, unexpected ${found - bundledRootFiles}" }
+    for (file in listOf("magiskboot.exe", "cygwin1.dll") + bundledRootFiles.map { "tools/$it" }) {
+        check(meta.resolve(file).length() > 0) { "Missing or empty bundled file: $file" }
+    }
+}
+
 tasks.withType<KotlinNativeLink>().configureEach {
+    inputs.files(metaInputs).withPropertyName("bundledMetaInf").withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.property("bundledRootManifest", bundledRootFiles.sorted())
+    outputs.dir(outputFile.map { it.parentFile.resolve("META-INF") })
+    doFirst { checkBundledTools(toolDir.asFile) }
     doLast {
         val dllFiles = angleDllDir.asFile.listFiles()?.filter { it.extension.equals("dll", ignoreCase = true) } ?: emptyList()
         val outputDir = outputFile.get().parentFile
@@ -71,13 +100,12 @@ tasks.withType<KotlinNativeLink>().configureEach {
         dllFiles.forEach { dll ->
             dll.copyTo(outputDir.resolve(dll.name), overwrite = true)
         }
-        if (toolDir.asFile.exists()) {
-            delete(outputDir.resolve("META-INF"))
-            copy {
-                from(toolDir)
-                into(outputDir.resolve("META-INF"))
-            }
+        delete(outputDir.resolve("META-INF"))
+        copy {
+            from(metaInputs)
+            into(outputDir.resolve("META-INF"))
         }
+        checkBundledTools(outputDir.resolve("META-INF"))
         if (firmwareDir.asFile.exists()) {
             delete(outputDir.resolve("firmware-update"))
             copy {
@@ -122,29 +150,68 @@ tasks.withType<KotlinNativeLink>().configureEach {
                 logger.warn("Failed to embed executable icon (exit code: $exitCode), continuing build without icon embedding")
             }
         }
+    }
+}
 
-        val folkToolOutputDir = outputDir.resolve("META-INF").resolve("tools").resolve("folktool")
-        folkToolOutputDir.mkdirs()
-        val folkToolBinaryDir = folkToolDir.file("kptools").asFile
-        if (folkToolBinaryDir.exists()) {
-            folkToolBinaryDir.copyRecursively(folkToolOutputDir, overwrite = true)
-        }
-        listOf(
-            folkToolDir.file("assets/kpimg").asFile,
-        ).filter { it.exists() }.forEach { source ->
-            source.copyTo(folkToolOutputDir.resolve(source.name), overwrite = true)
-        }
+val unitTests = tasks.named<KotlinNativeHostTest>("mingwX64Test") {
+    filter.excludeTestsMatching("OfflinePatchSmokeTest.*")
+    val temp = layout.buildDirectory.dir("tmp/unit-tests").get().asFile
+    environment("TEMP", temp.absolutePath)
+    environment("TMP", temp.absolutePath)
+    doFirst { temp.mkdirs() }
+}
 
-        val magiskToolOutputDir = outputDir.resolve("META-INF").resolve("tools").resolve("magiskpatcher")
-        magiskToolOutputDir.mkdirs()
-        listOf(
-            magiskPatcherDir.file("publish/MagiskPatcher.exe").asFile,
-            magiskPatcherDir.file("dependencies/7z.exe").asFile,
-            magiskPatcherDir.file("dependencies/7z.dll").asFile,
-            magiskPatcherDir.file("dependencies/magiskboot.exe").asFile,
-            magiskPatcherDir.file("dependencies/MagiskPatcher.csv").asFile,
-        ).filter { it.exists() }.forEach { source ->
-            source.copyTo(magiskToolOutputDir.resolve(source.name), overwrite = true)
+val smokeDir = layout.buildDirectory.dir("offline-patch-smoke").get().asFile
+val smokeBoot = rootProject.file(providers.gradleProperty("offlineSmokeBoot").getOrElse("fixtures/offline-patch/boot.img"))
+val smokeInit = rootProject.file(providers.gradleProperty("offlineSmokeInitBoot").getOrElse("fixtures/offline-patch/init_boot.img"))
+val prepareSmoke = tasks.register("prepareOfflinePatchSmoke") {
+    dependsOn("linkDebugTestMingwX64")
+    inputs.files(smokeBoot, smokeInit, metaInputs)
+    doLast {
+        check(smokeBoot.isFile && smokeInit.isFile) { "Supply -PofflineSmokeBoot and -PofflineSmokeInitBoot (stock Android images with AVB footers)" }
+        check(listOf(smokeBoot, smokeInit).none { it.canonicalFile.toPath().startsWith(smokeDir.canonicalFile.toPath()) }) { "Source fixture inside smoke output" }
+        delete(smokeDir)
+        smokeDir.mkdirs()
+        val binary = unitTests.get().executable
+        copy {
+            from(binary.parentFile) { include(binary.name, "*.dll") }
+            into(smokeDir)
         }
+        copy { from(metaInputs); into(smokeDir.resolve("META-INF")) }
+        val fixtures = smokeDir.resolve("fixtures").apply { mkdirs() }
+        smokeDir.resolve("firmware-update").mkdirs()
+        smokeDir.resolve("temp").mkdirs()
+        smokeInit.copyTo(smokeDir.resolve("firmware-update/init_boot.img"))
+        val boot = smokeBoot.copyTo(fixtures.resolve("boot.img"))
+        // Use the payload length recorded by the stock footer to create the bare fixture.
+        RandomAccessFile(boot, "r").use { input ->
+            require(input.length() >= 4096)
+            input.seek(input.length() - 64)
+            require(input.readInt() == 0x41564266 && input.readInt() == 1 && input.readInt() == 0) { "Boot fixture needs an AVB 1.0 footer" }
+            val payloadSize = input.readLong()
+            require(payloadSize in 4096..(input.length() - 64)) { "Invalid AVB original image size" }
+            val bare = boot.copyTo(fixtures.resolve("bare.img"))
+            RandomAccessFile(bare, "rw").use { it.setLength(payloadSize) }
+        }
+    }
+}
+
+tasks.register<KotlinNativeHostTest>("offlinePatchSmokeTest") {
+    group = "verification"
+    description = "Run all offline patchers on stock boot and init_boot fixtures."
+    binaryResultsDirectory.set(layout.buildDirectory.dir("test-results/$name/binary"))
+    reports.junitXml.outputLocation.set(layout.buildDirectory.dir("test-results/$name"))
+    reports.html.outputLocation.set(layout.buildDirectory.dir("reports/tests/$name"))
+    dependsOn(prepareSmoke)
+    executable(smokeDir.resolve("test.exe"))
+    workingDir = smokeDir.absolutePath
+    environment("TEMP", smokeDir.resolve("temp").absolutePath)
+    environment("TMP", smokeDir.resolve("temp").absolutePath)
+    filter.includeTestsMatching("OfflinePatchSmokeTest.*")
+    outputs.upToDateWhen { false }
+    outputs.doNotCacheIf("Real patchers must run on every invocation") { true }
+    doLast {
+        val leftovers = smokeDir.walkTopDown().filter { it.isFile && (it.name == "temp.gz" || it.extension in setOf("ps1", "log")) }.toList()
+        check(leftovers.isEmpty()) { "Unexpected smoke artifacts: $leftovers" }
     }
 }

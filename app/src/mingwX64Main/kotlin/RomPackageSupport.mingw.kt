@@ -42,7 +42,7 @@ data class FirmwareImageInfo(
         get() = initBootImageName != "未找到"
 
     val partitionNames: List<String>
-        get() = imageNames.map { it.removeSuffix(".img") }
+        get() = imageNames.map { it.substringBeforeLast('.') }
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -94,7 +94,8 @@ private fun listFirmwareImageNames(): List<String> {
         .map { it.trim() }
         .filter { it.isNotEmpty() }
     remove(outputPath)
-    return names
+    val archives = listOf("super", "super_ext").filter { pathExists(resolveRuntimePath("$it.zstd")) }
+    return (names.map { it.removePrefix("\uFEFF") } + archives.map { "$it.img" }).distinctBy { it.lowercase() }
 }
 
 private fun loadRemoteDeviceCodeMap(): Map<String, String> {
