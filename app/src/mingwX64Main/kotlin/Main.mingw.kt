@@ -1808,7 +1808,7 @@ private fun DeviceAboutPanel(
     }.joinToString(" / ").ifEmpty { "未找到" }
     val metrics = listOf(
         "处理器" to romPackageInfo.deviceCpu,
-        "刷入工具版本" to "OS4.0.261205",
+        "刷入工具版本" to "OS4.0.261206",
         "启动镜像" to bootImages,
         "作者" to romPackageInfo.author,
     )

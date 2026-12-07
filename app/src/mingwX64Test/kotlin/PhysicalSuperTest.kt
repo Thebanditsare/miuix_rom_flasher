@@ -35,7 +35,7 @@ class PhysicalSuperTest {
     @Test
     fun writeExtensionBeforeMetadataAndSkipBothInRootDebug() {
         val partitions = listOf("super", "SUPER_EXT", "boot")
-        assertEquals(listOf("boot", "SUPER_EXT", "super"), partitions.sortedBy(::physicalFlashOrder))
+        assertEquals(listOf("SUPER_EXT", "boot", "super"), partitions.sortedBy(::physicalFlashOrder))
         assertEquals(listOf("boot"), partitions.filterNot(::isPhysicalSuper))
         assertFalse(isPhysicalSuper("system_ext"))
     }

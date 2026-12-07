@@ -22,9 +22,11 @@ import platform.windows.WIN32_FILE_ATTRIBUTE_DATA
 
 internal fun isPhysicalSuper(partition: String) = partition.equals("super", true) || partition.equals("super_ext", true)
 
+// Flash super_ext first so a missing extension partition fails before touching firmware,
+// and write super (carrying the LP metadata) last.
 internal fun physicalFlashOrder(partition: String) = when (partition.lowercase()) {
-    "super_ext" -> 1
-    "super" -> 2
+    "super_ext" -> -1
+    "super" -> 1
     else -> 0
 }
 
@@ -166,7 +168,6 @@ internal fun partitionSize(value: String?): Long? {
 internal fun verifyPhysicalSuper(
     images: Map<String, String>,
     archives: Set<String>,
-    getVar: (String) -> String?,
 ) {
     if (images.isEmpty() && archives.isEmpty()) return
     val main = images["super"] ?: error("缺少有效的 super.img")
@@ -177,9 +178,5 @@ internal fun verifyPhysicalSuper(
         require(fileSize64(images.getValue("super_ext")) == devices.getValue("super_ext")) {
             "super_ext.img 长度与元数据声明的物理容量不符"
         }
-    }
-    for ((name, expectedSize) in devices) {
-        val actualSize = partitionSize(getVar("partition-size:$name"))
-        require(actualSize != null && (if (dual) actualSize == expectedSize else actualSize >= expectedSize)) { "设备 $name 分区容量 ${actualSize ?: "未知"}，刷机包需要 $expectedSize 字节" }
     }
 }

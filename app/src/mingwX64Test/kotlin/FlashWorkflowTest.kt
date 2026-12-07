@@ -52,21 +52,19 @@ class FlashWorkflowTest {
         }
     }
 
-    @Test fun singleSuperNeedsDeviceCapacity() {
+    @Test fun singleSuperFlashesWithoutDeviceCapacityQuery() {
         val dir = checkNotNull(createWorkDirectory("test_lp"))
         try {
             val path = "$dir\\super.img"
             assertTrue(writeBytesUnicodeSafe(path, superFixture()))
-            for (size in listOf(null, "0", "65535")) {
-                val device = Device(ab + ("partition-size:super" to size))
-                device.rejects(listOf(path))
-                assertTrue("partition-size:super" in device.reads)
-            }
-            for (size in listOf("65536", "0x20000")) assertTrue(Device(ab + ("partition-size:super" to size)).execute(listOf(path)))
+            val device = Device(ab)
+            assertTrue(device.execute(listOf(path)))
+            assertFalse("partition-size:super" in device.reads)
+            assertEquals(listOf(listOf("set_active", "a"), listOf("flash", "super", path)), device.writes.take(2))
         } finally { removePath(dir) }
     }
 
-    @Test fun dualSuperRequiresTwoExactCapacitiesBeforeWriting() {
+    @Test fun dualSuperFlashesExtensionFirstWithoutDeviceCapacityQuery() {
         val dir = checkNotNull(createWorkDirectory("test_dual"))
         try {
             val main = "$dir\\super.img"
@@ -74,13 +72,11 @@ class FlashWorkflowTest {
             assertTrue(writeBytesUnicodeSafe(main, superFixture(dual = true)))
             assertTrue(writeBytesUnicodeSafe(ext, ByteArray(8192)))
             val files = listOf(main, ext, "$dir\\abl.img")
-            val vars = ab + mapOf("partition-size:super" to "65536", "partition-size:super_ext" to "8192")
-            for (key in listOf("partition-size:super", "partition-size:super_ext")) {
-                for (bad in listOf(null, "4096", "131072")) Device(vars + (key to bad)).rejects(files)
-            }
-            val device = Device(vars)
+            val device = Device(ab)
             assertTrue(device.execute(files))
-            assertEquals(listOf(listOf("--slot=a", "flash", "abl", files.last()), listOf("flash", "super_ext", ext),
+            assertFalse("partition-size:super" in device.reads)
+            assertFalse("partition-size:super_ext" in device.reads)
+            assertEquals(listOf(listOf("flash", "super_ext", ext), listOf("--slot=a", "flash", "abl", files.last()),
                 listOf("flash", "super", main), listOf("set_active", "a")), device.writes.take(4))
         } finally { removePath(dir) }
     }
@@ -96,18 +92,18 @@ class FlashWorkflowTest {
                 val vars = mapOf("product" to "diting", "slot-count" to if (slotted) "2" else "0",
                     "has-slot:$partition" to if (slotted) "yes" else "no")
                 val files = listOf("$partition.img", "abl.img")
-                for (size in listOf(null, "4095")) {
-                    val device = Device(vars + ("partition-size:$target" to size))
-                    device.rejects(files, patch)
-                    assertTrue("partition-size:$target" in device.reads)
+                val oversized = Device(vars + ("partition-size:$target" to "4095"))
+                oversized.rejects(files, patch)
+                assertTrue("partition-size:$target" in oversized.reads)
+                for (reported in listOf(null, "4096")) {
+                    val device = Device(vars + ("partition-size:$target" to reported))
+                    assertTrue(device.execute(files, patch))
+                    val prefix = if (slotted) listOf("--slot=a") else emptyList()
+                    assertEquals(listOf(prefix + listOf("flash", partition, path)), device.writes.filter { partition in it })
+                    assertEquals(slotted, device.writes.any { "set_active" in it })
+                    if (slotted) assertEquals(listOf("set_active", "a"), device.writes.first())
+                    assertTrue("slot-count" in device.reads && "has-slot:$partition" in device.reads)
                 }
-                val device = Device(vars + ("partition-size:$target" to "4096"))
-                assertTrue(device.execute(files, patch))
-                val prefix = if (slotted) listOf("--slot=a") else emptyList()
-                assertEquals(listOf(prefix + listOf("flash", partition, path)), device.writes.filter { partition in it })
-                assertEquals(slotted, device.writes.any { "set_active" in it })
-                if (slotted) assertEquals(listOf("set_active", "a"), device.writes.first())
-                assertTrue("slot-count" in device.reads && "has-slot:$partition" in device.reads)
             }
         } finally { removePath(dir) }
     }

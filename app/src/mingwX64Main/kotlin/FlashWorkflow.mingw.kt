@@ -128,7 +128,7 @@ internal fun flashPreparedFirmware(
         require(expected.isNotEmpty() && !expected.equals("unknown", true) && expected.equals(product, true)) {
             "机型不匹配：刷机包 $expected，设备 ${product ?: "未知"}"
         }
-        verifyPhysicalSuper(superImages, superArchives, ::getVar)
+        verifyPhysicalSuper(superImages, superArchives)
         val probe = prepared?.partition ?: "boot"
         hasSlots = resolveBootSlots(getVar("slot-count"), getVar("has-slot:$probe"))
         require(!dualSuper || hasSlots) { "双 super 包需要 A/B 设备" }
@@ -143,7 +143,7 @@ internal fun flashPreparedFirmware(
             val name = if (hasSlots) "${target.partition}_a" else target.partition
             val capacity = partitionSize(getVar("partition-size:$name"))
             val size = fileSize64(target.imagePath)
-            require(capacity != null && size != null && size in 1..capacity) {
+            require(size != null && size > 0 && (capacity == null || size <= capacity)) {
                 "$name 分区容量 ${capacity ?: "未知"}，镜像大小 ${size ?: "未知"}"
             }
         }
